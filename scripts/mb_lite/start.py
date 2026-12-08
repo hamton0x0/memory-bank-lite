@@ -153,21 +153,40 @@ def build_start_context(bank: Path, section: str | None = None, *, max_bytes: in
         size = len(candidate.encode("utf-8"))
         if size <= max_bytes:
             return candidate
-        trimmed = True
+        # Only content that is actually present counts as optional. lesson_limit
+        # starts at LESSON_SUMMARY_MAX even when the Bank has no lessons; treating
+        # that counter as removable used to set trimmed=True and inject the
+        # trim notice on an otherwise irreducible render (979136b).
         if note_titles:
             note_titles.pop()
+            trimmed = True
         elif recent:
             recent.pop(0)
+            trimmed = True
         elif stage_detail:
             stage_detail = ""
-        elif lesson_limit:
+            trimmed = True
+        elif lessons:
             lesson_limit -= 1
             lessons = _lesson_summary(all_lessons, lesson_limit)
+            trimmed = True
+        elif stage_title:
+            # The stage heading survived after its detail was cleared, so a long
+            # title stayed in the "irreducible" base and was measured again
+            # after attention.
+            stage_title = ""
+            trimmed = True
+        elif trimmed:
+            # The omission notice itself does not fit the caller's budget. It is
+            # optional; drop it and keep the protected sections so the caller
+            # can still degrade handoff and attention under the hard cap.
+            trimmed = False
         elif size > MAX_BYTES:
             raise MbError("start output exceeds 8192 bytes after optional trimming", 1)
         else:
-            # Optional content is exhausted but the render still fits the hard cap:
-            # return it as-is so the caller can degrade the assembled tail.
+            # Protected sections alone are over the caller's budget but within
+            # the hard cap. Return them so the caller can degrade the tail
+            # instead of failing while optional bytes are already gone.
             return candidate
 
 
@@ -287,6 +306,25 @@ def _attention_reserve(lines: list[str]) -> int:
     return marker + smallest + notice
 
 
+def _minimum_attention_bytes(lines: list[str]) -> int:
+    """Smallest attention block ``_insert_attention`` can still emit.
+
+    The trim reserve above tries to keep one real entry. This floor is the
+    last-resort block (the omission notice, or the single placeholder line
+    when that line is shorter) and is what handoff insertion must leave
+    untouched. Reserving it only in the v1 trim budget is not enough: when
+    protected sections already exceed that budget, the base comes back larger
+    and handoff would otherwise pack up to the hard cap.
+    """
+    marker = "\n\n## Attention\n\n"
+    if not lines:
+        return len((marker + "No active attention.").encode("utf-8"))
+    notice = len((marker + _omitted_attention_notice(len(lines))).encode("utf-8"))
+    if len(lines) == 1:
+        return min(notice, len((marker + lines[0]).encode("utf-8")))
+    return notice
+
+
 def _omitted_members_notice(count: int) -> str:
     return f"- ... {count} member summaries omitted"
 
@@ -341,7 +379,11 @@ def build_v2_start_context(
     if not attention:
         attention = ["No active attention."]
     cap = MAX_BYTES - extra_reserve
-    output = _insert_handoff(base, handoff, cap)
+    # 540bd7c reserved this floor only by shrinking optional v1 sections. When
+    # current/open items are already larger than that budget, the base is
+    # returned as-is and handoff used to consume the rest of the hard cap,
+    # so the attention notice was measured on a full buffer and failed closed.
+    output = _insert_handoff(base, handoff, cap - _minimum_attention_bytes(attention))
     return _insert_attention(output, attention, cap)
 
 

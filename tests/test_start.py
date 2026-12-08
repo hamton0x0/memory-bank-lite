@@ -213,16 +213,95 @@ class V2StartBudgetTests(unittest.TestCase):
             )
 
     def test_attention_still_fails_closed_when_protected_leaves_no_room(self):
+        # The render of this focus is about 8154 bytes. Together with the
+        # attention omission notice (~78 bytes) that exceeds 8192, which is the
+        # real fail-closed condition. A focus of 7970 (~8074 bytes of protected
+        # render) still leaves room for that notice; it used to fail only
+        # because handoff and a phantom trim notice consumed the slack.
         with tempfile.TemporaryDirectory() as root:
             bank = self.make_v2_bank(Path(root))
             (bank / "status.md").write_text(
-                "**Focus:** " + "f" * 7970 + "\n**Next:** ship\n**Blockers:** None\n",
+                "**Focus:** " + "f" * 8050 + "\n**Next:** ship\n**Blockers:** None\n",
                 encoding="utf-8",
             )
             (bank / "checklist.md").write_text("# Checklist\n\n", encoding="utf-8")
             with self.assertRaises(MbError) as ctx:
                 build_v2_start_context(bank)
             self.assertIn("exceed 8192 bytes after attention", str(ctx.exception))
+
+    def test_handoff_yields_when_protected_exceeds_the_reserved_budget(self):
+        """Protected sections above the tail budget must not hard-fail.
+
+        540bd7c trimmed optional progress against
+        ``8192 - handoff_reserve - attention_reserve`` and assumed the base
+        would come back inside that budget. Current + open items are not
+        optional. Once they exceed the budget but still leave room for the
+        attention notice, ``_insert_handoff`` used to pack the hard cap and
+        ``_insert_attention`` raised "after attention".
+        """
+        with tempfile.TemporaryDirectory() as root:
+            bank = self.make_v2_bank(Path(root))
+            (bank / "status.md").write_text(
+                "**Focus:** registry\n**Next:** ship\n**Blockers:** None\n",
+                encoding="utf-8",
+            )
+            items = "\n".join(
+                f"- [ ] open item {i:03d} " + "o" * 80 for i in range(70)
+            )
+            (bank / "checklist.md").write_text("# Checklist\n\n" + items + "\n", encoding="utf-8")
+            (bank / "progress.md").write_text("", encoding="utf-8")
+            handoff = "\n".join(f"- step {i:02d} " + "h" * 60 for i in range(18))
+            (bank / "handoff.md").write_text(
+                compose_handoff_file(None, "### 2026-11-08 15:33:03 - resume\n\n" + handoff),
+                encoding="utf-8",
+            )
+            output = build_v2_start_context(bank)
+            self.assertLessEqual(len(output.encode("utf-8")), 8192)
+            self.assertIn("## Attention", output)
+            self.assertIn("attention items omitted; use start --section attention", output)
+            self.assertIn("handoff lines omitted; use start --section handoff", output)
+            self.assertIn("open item 001", output)
+
+    def test_no_lessons_do_not_inject_a_trim_notice_over_the_attention_floor(self):
+        """``lesson_limit`` is 3 even when lessons.md has no entries.
+
+        Decrementing that counter used to mark the render trimmed and append
+        the 74-byte notice onto protected sections that were only a few bytes
+        over the attention budget, which then failed "after attention".
+        """
+        with tempfile.TemporaryDirectory() as root:
+            bank = self.make_v2_bank(Path(root))
+            (bank / "status.md").write_text(
+                "**Focus:** " + "f" * 8000 + "\n**Next:** ship\n**Blockers:** None\n",
+                encoding="utf-8",
+            )
+            (bank / "checklist.md").write_text("# Checklist\n\n", encoding="utf-8")
+            (bank / "progress.md").write_text("", encoding="utf-8")
+            (bank / "handoff.md").write_text("", encoding="utf-8")
+            output = build_v2_start_context(bank)
+            self.assertLessEqual(len(output.encode("utf-8")), 8192)
+            self.assertIn("## Attention", output)
+            self.assertNotIn("Older optional context was trimmed", output)
+
+    def test_long_stage_title_is_dropped_before_attention_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            bank = self.make_v2_bank(Path(root))
+            (bank / "status.md").write_text(
+                "**Focus:** " + "f" * 7900 + "\n**Next:** ship\n**Blockers:** None\n",
+                encoding="utf-8",
+            )
+            (bank / "checklist.md").write_text("# Checklist\n\n", encoding="utf-8")
+            (bank / "progress.md").write_text("", encoding="utf-8")
+            (bank / "handoff.md").write_text("", encoding="utf-8")
+            (bank / "plans").mkdir(exist_ok=True)
+            (bank / "plans" / "a.md").write_text(
+                "### Stage 1: " + "S" * 400 + "\n- [ ] x\n" + "d" * 200,
+                encoding="utf-8",
+            )
+            output = build_v2_start_context(bank)
+            self.assertLessEqual(len(output.encode("utf-8")), 8192)
+            self.assertIn("## Attention", output)
+            self.assertNotIn("S" * 80, output)
 
 
 class V2StartLessonsTests(unittest.TestCase):
