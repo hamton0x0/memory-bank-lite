@@ -1,3 +1,4 @@
+import re
 import tempfile
 import unittest
 from datetime import date
@@ -8,6 +9,10 @@ from scripts.mb_lite.bank import initialize_bank
 from scripts.mb_lite.errors import MbError
 from scripts.mb_lite.handoff import compose_handoff_file
 from scripts.mb_lite.start import (
+    _current,
+    _open_item_lines,
+    _open_items_body,
+    _render,
     build_start_context,
     build_v2_start_context,
     build_workspace_start_context,
@@ -261,6 +266,7 @@ class V2StartBudgetTests(unittest.TestCase):
             self.assertIn("attention items omitted; use start --section attention", output)
             self.assertIn("handoff lines omitted; use start --section handoff", output)
             self.assertIn("open item 001", output)
+            self.assertNotIn("open items omitted", output)
 
     def test_no_lessons_do_not_inject_a_trim_notice_over_the_attention_floor(self):
         """``lesson_limit`` is 3 even when lessons.md has no entries.
@@ -457,6 +463,158 @@ class WorkspaceStartBudgetTests(unittest.TestCase):
             output = build_workspace_start_context(bank, members, "members")
             self.assertIn("- alpha:", output)
             self.assertIn("- beta:", output)
+
+
+class OpenItemsBudgetTests(unittest.TestCase):
+    """A checklist that overflows the hard cap must degrade, not fail closed.
+
+    Measured on a long-lived Bank (2026-12-08): Current was 1113 bytes and 61
+    unchecked lines were 7142 bytes, so the protected render was 8300. Attention
+    and handoff already drop lines with a counted notice; Open Items used to be
+    irreducible, so ``mb start`` died even though Current alone was small.
+    """
+
+    def write_current(self, bank: Path, size: int) -> None:
+        (bank / "status.md").write_text(
+            f"<!-- mb-lite:current:start -->{'C' * size}<!-- mb-lite:current:end -->\n",
+            encoding="utf-8",
+        )
+
+    def write_checklist(self, bank: Path, count: int, total: int) -> None:
+        newlines = max(count - 1, 0)
+        payload = total - newlines
+        self.assertGreaterEqual(payload, count)
+        base, extra = divmod(payload, count)
+        lines = []
+        for index in range(count):
+            width = base + (1 if index < extra else 0)
+            prefix = f"- [ ] item {index:02d} "
+            self.assertGreaterEqual(width, len(prefix))
+            lines.append(prefix + ("o" * (width - len(prefix))))
+        body = "\n".join(lines)
+        self.assertEqual(len(body.encode("utf-8")), total)
+        (bank / "checklist.md").write_text(body + "\n", encoding="utf-8")
+
+    def make_sunday_bank(self, root: Path) -> Path:
+        bank = Path(root) / ".memory-bank"
+        initialize_bank(bank)
+        self.write_current(bank, 1113)
+        self.write_checklist(bank, 61, 7142)
+        (bank / "progress.md").write_text("", encoding="utf-8")
+        source = (bank / "attention.md").read_text(encoding="utf-8")
+        (bank / "attention.md").write_text(
+            render_attention(
+                source,
+                (
+                    AttentionEntry(
+                        "ATT-001",
+                        "sample attention that must still appear",
+                        "project",
+                        "high",
+                        "active",
+                        "reason",
+                        "evidence",
+                        date(2026, 12, 1),
+                        90,
+                    ),
+                ),
+            ),
+            encoding="utf-8",
+        )
+        handoff = "\n".join(f"- handoff step {index:02d}" for index in range(3))
+        (bank / "handoff.md").write_text(
+            compose_handoff_file(None, "### 2026-12-08 09:00:00 - resume\n\n" + handoff),
+            encoding="utf-8",
+        )
+        return bank
+
+    def test_sunday_shape_is_over_the_hard_cap_before_degrading(self):
+        with tempfile.TemporaryDirectory() as root:
+            bank = self.make_sunday_bank(Path(root))
+            current = _current((bank / "status.md").read_text(encoding="utf-8"))
+            items = _open_item_lines((bank / "checklist.md").read_text(encoding="utf-8"))
+            open_items = _open_items_body(items, len(items))
+            protected = _render(current, open_items, "", "", [], [], [], False)
+            self.assertEqual(len(current.encode("utf-8")), 1113)
+            self.assertEqual(len(items), 61)
+            self.assertEqual(len(open_items.encode("utf-8")), 7142)
+            self.assertEqual(len(protected.encode("utf-8")), 8300)
+
+    def test_sunday_shaped_v2_start_omits_open_items_with_a_counted_notice(self):
+        with tempfile.TemporaryDirectory() as root:
+            bank = self.make_sunday_bank(Path(root))
+            before = {path: path.read_bytes() for path in bank.rglob("*") if path.is_file()}
+            output = build_v2_start_context(bank)
+            self.assertLessEqual(len(output.encode("utf-8")), 8192)
+            self.assertIn("## Current", output)
+            self.assertIn("C" * 32, output)
+            self.assertIn("## Attention", output)
+            self.assertIn("ATT-001", output)
+            self.assertIn("## Handoff", output)
+            self.assertIn("handoff step 00", output)
+            self.assertIn("- [ ] item 00 ", output)
+            self.assertNotIn("- [ ] item 60 ", output)
+            match = re.search(
+                r"- \.\.\. (\d+) open items omitted; use start --section open-items",
+                output,
+            )
+            self.assertIsNotNone(match)
+            omitted = int(match.group(1))
+            shown = len(re.findall(r"(?m)^- \[ \] ", output))
+            self.assertGreater(omitted, 0)
+            self.assertEqual(shown + omitted, 61)
+            section = build_v2_start_context(bank, "open-items")
+            self.assertLessEqual(len(section.encode("utf-8")), 8192)
+            self.assertEqual(len(re.findall(r"(?m)^- \[ \] ", section)), 61)
+            self.assertNotIn("omitted", section)
+            self.assertEqual(before, {path: path.read_bytes() for path in bank.rglob("*") if path.is_file()})
+
+    def test_sunday_shaped_v1_start_also_degrades_open_items(self):
+        with tempfile.TemporaryDirectory() as root:
+            bank = self.make_sunday_bank(Path(root))
+            output = build_start_context(bank)
+            self.assertLessEqual(len(output.encode("utf-8")), 8192)
+            self.assertIn("C" * 32, output)
+            self.assertRegex(
+                output,
+                r"- \.\.\. [1-9][0-9]* open items omitted; use start --section open-items",
+            )
+            self.assertIn("- [ ] item 00 ", output)
+
+    def test_one_oversized_open_item_degrades_to_the_notice_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            bank = self.make_sunday_bank(Path(root))
+            self.write_current(bank, 400)
+            (bank / "checklist.md").write_text("- [ ] " + "o" * 8000 + "\n", encoding="utf-8")
+            output = build_v2_start_context(bank)
+            self.assertLessEqual(len(output.encode("utf-8")), 8192)
+            self.assertIn("C" * 32, output)
+            self.assertIn("- ... 1 open items omitted; use start --section open-items", output)
+            self.assertNotIn("o" * 80, output)
+            self.assertIn("ATT-001", output)
+
+    def test_later_open_items_drop_before_the_prefix(self):
+        with tempfile.TemporaryDirectory() as root:
+            bank = self.make_sunday_bank(Path(root))
+            self.write_current(bank, 400)
+            small = "- [ ] keep me"
+            huge = "- [ ] " + "o" * 8000
+            (bank / "checklist.md").write_text(small + "\n" + huge + "\n", encoding="utf-8")
+            output = build_v2_start_context(bank)
+            self.assertLessEqual(len(output.encode("utf-8")), 8192)
+            self.assertIn(small, output)
+            self.assertNotIn("o" * 80, output)
+            self.assertIn("- ... 1 open items omitted; use start --section open-items", output)
+
+    def test_current_plus_notice_still_fails_closed(self):
+        with tempfile.TemporaryDirectory() as root:
+            bank = self.make_sunday_bank(Path(root))
+            self.write_current(bank, 9000)
+            (bank / "checklist.md").write_text("- [ ] item\n", encoding="utf-8")
+            with self.assertRaises(MbError) as ctx:
+                build_v2_start_context(bank)
+            self.assertIn("current=", str(ctx.exception))
+            self.assertIn("protected start sections exceed 8192 bytes", str(ctx.exception))
 
 
 if __name__ == "__main__":
