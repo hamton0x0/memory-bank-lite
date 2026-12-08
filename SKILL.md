@@ -43,6 +43,9 @@ python3 <skill-dir>/scripts/mb.py --project-root "$PWD" <action>
 - `start` is strictly read-only. A Workspace start includes bounded member
   summaries. A Project start shows at most three distilled lesson titles plus an
   omission count; `start --section lessons` returns the full lesson list.
+  Open Items are included whole when they fit in 8192 bytes. When Current plus
+  the full checklist does not fit, tail items are dropped and the section names
+  the omitted count; `start --section open-items` returns the full checklist.
 - `recall <query>` searches the current scope's Banks (including `archive/`,
   notes, and `lessons.md`) and bound published pages. Distilled lessons form the
   first result tier, ahead of every raw progress chunk.

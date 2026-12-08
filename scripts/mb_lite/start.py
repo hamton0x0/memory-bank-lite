@@ -25,9 +25,48 @@ def _current(status: str) -> str:
     return "\n".join(lines) or "Current state is not recorded."
 
 
-def _open_items(checklist: str) -> str:
-    items = [line for line in checklist.splitlines() if re.match(r"^\s*[-*]\s+\[\s\]\s+", line)]
-    return "\n".join(items) or "No open items."
+def _open_item_lines(checklist: str) -> list[str]:
+    return [line for line in checklist.splitlines() if re.match(r"^\s*[-*]\s+\[\s\]\s+", line)]
+
+
+def _omitted_open_items_notice(count: int) -> str:
+    return f"- ... {count} open items omitted; use start --section open-items"
+
+
+def _open_items_body(items: list[str], shown: int) -> str:
+    """Checklist body keeping the first ``shown`` lines.
+
+    Dropped lines are whole checklist entries, counted in an explicit notice,
+    same as attention and handoff. ``shown`` may be zero. An empty checklist
+    stays "No open items." rather than an omission notice.
+    """
+    if not items:
+        return "No open items."
+    shown = max(0, min(shown, len(items)))
+    lines = items[:shown]
+    if shown < len(items):
+        lines.append(_omitted_open_items_notice(len(items) - shown))
+    return "\n".join(lines)
+
+
+def _fit_open_items_body(current: str, items: list[str], limit: int) -> str | None:
+    """Largest open-items body whose protected render fits ``limit``.
+
+    The protected render is Current plus Open Items and their headings, with
+    no optional sections. Returns None when even the omission notice (or the
+    empty placeholder) does not fit.
+    """
+    if limit < 0:
+        return None
+    shown = len(items)
+    while True:
+        body = _open_items_body(items, shown)
+        candidate = _render(current, body, "", "", [], [], [], False)
+        if len(candidate.encode("utf-8")) <= limit:
+            return body
+        if shown == 0:
+            return None
+        shown -= 1
 
 
 def _focus(current: str) -> str:
@@ -118,11 +157,18 @@ def _render(current, open_items, stage_title, stage_detail, lessons, recent, not
     return "\n\n".join(sections).rstrip() + "\n"
 
 
-def build_start_context(bank: Path, section: str | None = None, *, max_bytes: int = MAX_BYTES) -> str:
+def build_start_context(
+    bank: Path,
+    section: str | None = None,
+    *,
+    max_bytes: int = MAX_BYTES,
+    ceiling: int | None = None,
+) -> str:
     bank = Path(bank)
     validate_bank(bank)
     current = _current(read_bank_text(bank, "status.md", required=True) or "")
-    open_items = _open_items(read_bank_text(bank, "checklist.md", required=True) or "")
+    items = _open_item_lines(read_bank_text(bank, "checklist.md", required=True) or "")
+    open_items = _open_items_body(items, len(items))
     recent = _recent(read_bank_text(bank, "progress.md", required=True) or "")
     stage_title, stage_detail = _active_stage(bank)
     all_lessons = _lesson_lines(bank)
@@ -144,9 +190,36 @@ def build_start_context(bank: Path, section: str | None = None, *, max_bytes: in
         if len(output.encode("utf-8")) > MAX_BYTES:
             raise MbError(f"start section {section} exceeds 8192 bytes; use recall", 1)
         return output
+    # Current is irreducible. Open Items are not: a long-lived checklist can
+    # push Current + every unchecked line past 8192 while Current itself is
+    # small (2026-12-08). Attention, handoff, and members already degrade with
+    # a counted notice; Open Items do the same, but only once the full
+    # checklist no longer fits the hard cap. Under the cap they stay whole so
+    # a crowded tail still degrades handoff and attention instead of the list
+    # (6fa8ea9). ``ceiling`` is the caller's last-resort limit, used when the
+    # preferred ``max_bytes`` budget cannot hold even Current plus the notice
+    # — typically the hard cap minus the attention floor.
+    minimum = _render(current, _open_items_body(items, 0), "", "", [], [], [], False)
     protected = _render(current, open_items, "", "", [], [], [], False)
+    if len(minimum.encode("utf-8")) > MAX_BYTES:
+        raise MbError(
+            f"protected start sections exceed 8192 bytes (current={len(current.encode('utf-8'))}, open-items={len(open_items.encode('utf-8'))}); use start --section or recall",
+            1,
+        )
     if len(protected.encode("utf-8")) > MAX_BYTES:
-        raise MbError(f"protected start sections exceed 8192 bytes (current={len(current.encode('utf-8'))}, open-items={len(open_items.encode('utf-8'))}); use start --section or recall", 1)
+        hard_ceiling = MAX_BYTES if ceiling is None else min(ceiling, MAX_BYTES)
+        limits: list[int] = []
+        for limit in (min(max_bytes, MAX_BYTES), hard_ceiling, MAX_BYTES):
+            if limit >= 0 and limit not in limits:
+                limits.append(limit)
+        fitted: str | None = None
+        for limit in limits:
+            fitted = _fit_open_items_body(current, items, limit)
+            if fitted is not None:
+                break
+        if fitted is None:
+            raise MbError("start output exceeds 8192 bytes after optional trimming", 1)
+        open_items = fitted
     trimmed = False
     while True:
         candidate = _render(current, open_items, stage_title, stage_detail, lessons, recent, note_titles, trimmed)
@@ -371,7 +444,16 @@ def build_v2_start_context(
             - _attention_reserve(attention)
             - extra_reserve
         )
-        base = build_start_context(bank, None, max_bytes=budget)
+        # When Current + the full checklist exceed the hard cap, degrade Open
+        # Items against this ceiling so the attention floor still fits. The
+        # preferred budget above is tried first and keeps the full tail reserve.
+        cap = MAX_BYTES - extra_reserve
+        base = build_start_context(
+            bank,
+            None,
+            max_bytes=budget,
+            ceiling=cap - _minimum_attention_bytes(attention),
+        )
     else:
         base = build_start_context(bank, section)
     if section is not None:
